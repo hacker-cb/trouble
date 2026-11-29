@@ -462,7 +462,12 @@ impl Inner {
         storage: &mut ConnectionStorage<P::Packet>,
     ) -> Result<(), Error> {
         let mut bond = None;
-        let res: Result<(), Error> = if let Some(sm) = Self::pairing_sm_for(self.pairing_sm.as_mut(), storage) {
+        // A pairing that already finished (a bond resumed later on the same
+        // connection address, in the same boot) is not this encryption's:
+        // the bond lookup below handles it.
+        let res: Result<(), Error> = if let Some(sm) = Self::pairing_sm_for(self.pairing_sm.as_mut(), storage)
+            .filter(|sm| sm.result().is_none())
+        {
             let mut ops = PairingOpsImpl {
                 bonds,
                 events,
