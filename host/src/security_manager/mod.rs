@@ -462,11 +462,8 @@ impl Inner {
         storage: &mut ConnectionStorage<P::Packet>,
     ) -> Result<(), Error> {
         let mut bond = None;
-        // A pairing that already finished (a bond resumed later on the same
-        // connection address, in the same boot) is not this encryption's:
-        // the bond lookup below handles it.
-        let res: Result<(), Error> = if let Some(sm) = Self::pairing_sm_for(self.pairing_sm.as_mut(), storage)
-            .filter(|sm| sm.result().is_none())
+        let res: Result<(), Error> = if let Some(sm) =
+            Self::pairing_sm_for(self.pairing_sm.as_mut(), storage).filter(|sm| sm.result().is_none())
         {
             let mut ops = PairingOpsImpl {
                 bonds,
@@ -542,7 +539,7 @@ impl Inner {
         if has_bond {
             storage.bond_rejected = true;
         }
-        if let Some(sm) = Self::pairing_sm_for(self.pairing_sm.as_mut(), storage) {
+        if let Some(sm) = Self::pairing_sm_for(self.pairing_sm.as_mut(), storage).filter(|sm| sm.result().is_none()) {
             // If we were waiting for bonded encryption, mark the bond as
             // rejected on this connection so the next pairing attempt will
             // skip bonded encryption and initiate fresh pairing instead.
@@ -1320,12 +1317,12 @@ mod tests {
     use core::cell::RefCell;
     use std::boxed::Box;
 
-    use bt_hci::param::{ConnHandle, LeConnRole};
+    use bt_hci::param::{ConnHandle, LeConnRole, Status};
     use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 
     use super::*;
     use crate::connection::ConnParams;
-    use crate::connection_manager::{ConnectionManager, ConnectionStorage};
+    use crate::connection_manager::{ConnectionManager, ConnectionStorage, ResolvablePrivateAddrs};
     use crate::prelude::DefaultPacketPool;
     use crate::IoCapabilities;
 
@@ -1390,6 +1387,94 @@ mod tests {
             assert_eq!(inner.pairing_sm.as_ref().unwrap().peer_address(), other);
             Ok(())
         }));
+    }
+
+    fn pair_on_rpa_and_disconnect(mgr: &ConnectionManager<'static, DefaultPacketPool>) {
+        let sm = &mgr.security_manager;
+        let first = ConnHandle::new(5);
+        let irk = unwrap!(IdentityResolvingKey::new(0x1234));
+        let identity = Identity {
+            addr: Address::random([0x13, 2, 3, 4, 5, 0xc6]),
+            irk: Some(irk),
+        };
+        let rpa = Address::random(irk.generate_resolvable_address());
+        *sm.inner.borrow_mut() = test_inner(rpa);
+
+        unwrap!(mgr.connect(first, rpa, LeConnRole::Peripheral, ConnParams::new()));
+        unwrap!(mgr.with_connected_handle(first, |storage| {
+            unwrap!(sm.inner.borrow_mut().handle_encryption_success(
+                &mut sm.bonds.borrow_mut(),
+                &sm.events,
+                true,
+                mgr,
+                storage
+            ));
+            unwrap!(sm.bonds.borrow_mut().push(BondInformation::new(
+                identity,
+                LongTermKey::new(3),
+                SecurityLevel::EncryptedAuthenticated,
+                true,
+            )));
+            storage.peer_identity = identity;
+            Ok(())
+        }));
+        unwrap!(mgr.disconnected(first, Status::UNSPECIFIED));
+        assert_eq!(sm.inner.borrow().pairing_sm.as_ref().unwrap().result(), Some(Ok(())));
+
+        unwrap!(mgr.connect_with_rpas(
+            ConnHandle::new(6),
+            identity.addr,
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+            ResolvablePrivateAddrs {
+                local: None,
+                peer: Some(rpa.addr),
+            },
+        ));
+    }
+
+    #[test]
+    fn encryption_success_uses_bond_when_pairing_sm_for_same_peer_finished() {
+        let mgr = setup_manager();
+        let sm = &mgr.security_manager;
+        pair_on_rpa_and_disconnect(mgr);
+
+        unwrap!(mgr.with_connected_handle(ConnHandle::new(6), |storage| {
+            unwrap!(sm.inner.borrow_mut().handle_encryption_success(
+                &mut sm.bonds.borrow_mut(),
+                &sm.events,
+                true,
+                mgr,
+                storage
+            ));
+            assert_eq!(storage.security_level, SecurityLevel::EncryptedAuthenticated);
+            assert!(matches!(
+                storage.events.try_receive(),
+                Ok(ConnectionEvent::Encrypted {
+                    security_level: SecurityLevel::EncryptedAuthenticated,
+                    bond: Some(_),
+                })
+            ));
+            Ok(())
+        }));
+        assert_eq!(sm.inner.borrow().pairing_sm.as_ref().unwrap().result(), Some(Ok(())));
+    }
+
+    #[test]
+    fn encryption_failure_leaves_finished_pairing_sm_for_same_peer() {
+        let mgr = setup_manager();
+        let sm = &mgr.security_manager;
+        pair_on_rpa_and_disconnect(mgr);
+
+        unwrap!(mgr.with_connected_handle(ConnHandle::new(6), |storage| {
+            sm.inner
+                .borrow_mut()
+                .handle_encryption_failure(&mut sm.bonds.borrow_mut(), &sm.events, mgr, storage);
+            assert!(storage.bond_rejected);
+            assert!(storage.events.try_receive().is_err());
+            Ok(())
+        }));
+        assert_eq!(sm.inner.borrow().pairing_sm.as_ref().unwrap().result(), Some(Ok(())));
     }
 
     #[test]
