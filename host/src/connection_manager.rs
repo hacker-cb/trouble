@@ -106,6 +106,8 @@ struct State {
     peripheral_waker: WakerRegistration,
     disconnect_waker: WakerRegistration,
     default_link_credits: usize,
+    #[cfg(feature = "security")]
+    default_pairable: bool,
 }
 
 type EventChannel = Channel<NoopRawMutex, ConnectionEvent, { config::CONNECTION_EVENT_QUEUE_SIZE }>;
@@ -142,6 +144,8 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 peripheral_waker: WakerRegistration::new(),
                 disconnect_waker: WakerRegistration::new(),
                 default_link_credits: 0,
+                #[cfg(feature = "security")]
+                default_pairable: true,
             }),
             connections,
             #[cfg(feature = "per-connection-address")]
@@ -580,6 +584,9 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 {
                     storage.bond_rejected = false;
                     storage.smp_timeout = false;
+                    // Set here, as the link comes up: a Pairing Request can
+                    // arrive before the connection is accepted.
+                    storage.pairable = state.default_pairable;
                 }
                 #[cfg(feature = "security")]
                 {
@@ -675,6 +682,12 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
 
     pub(crate) async fn accept(&'d self, role: LeConnRole, peers: &[Address]) -> Connection<'d, P> {
         poll_fn(|cx| self.poll_accept(role, peers, Some(cx))).await
+    }
+
+    /// Whether connections made from now on start pairable.
+    #[cfg(feature = "security")]
+    pub(crate) fn set_default_pairable(&self, pairable: bool) {
+        self.state.borrow_mut().default_pairable = pairable;
     }
 
     pub(crate) fn set_link_credits(&self, credits: usize) {

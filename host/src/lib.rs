@@ -956,6 +956,19 @@ impl<'stack, C: Controller, P: PacketPool> Stack<'stack, C, P> {
             .set_io_capabilities(io_capabilities);
     }
 
+    /// Set whether connections made from now on start pairable.
+    ///
+    /// A connection takes this value as its link comes up, before it is accepted, so a
+    /// Pairing Request in the first connection event already meets it; change it per
+    /// connection afterwards with [`Connection::set_pairable`]. Connections already made
+    /// keep theirs. The default is `true`.
+    ///
+    /// Only relevant if the feature `security` is enabled.
+    #[cfg(feature = "security")]
+    pub fn set_default_pairable(&self, pairable: bool) {
+        self.host_state.connections.set_default_pairable(pairable);
+    }
+
     /// Set a fixed passkey to use for PassKey Entry pairing (DisplayOnly).
     ///
     /// When set, this passkey will be displayed to the user instead of a randomly generated one.

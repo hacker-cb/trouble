@@ -1580,6 +1580,52 @@ mod tests {
     }
 
     #[test]
+    fn connection_takes_the_default_pairable_as_it_comes_up() {
+        let mgr = setup_manager();
+        mgr.set_default_pairable(false);
+        let handle = ConnHandle::new(8);
+        unwrap!(mgr.connect(
+            handle,
+            Address::random([0x17, 2, 3, 4, 5, 6]),
+            LeConnRole::Peripheral,
+            ConnParams::new()
+        ));
+        assert!(!unwrap!(
+            mgr.with_connected_handle(handle, |storage| Ok(storage.pairable))
+        ));
+        // A connection already made keeps its setting.
+        mgr.set_default_pairable(true);
+        assert!(!unwrap!(
+            mgr.with_connected_handle(handle, |storage| Ok(storage.pairable))
+        ));
+    }
+
+    #[test]
+    fn pairing_request_before_accept_is_refused_when_not_pairable_by_default() {
+        let mgr = setup_manager();
+        mgr.set_default_pairable(false);
+        let handle = ConnHandle::new(9);
+        let peer = Identity::from(Address::random([0x18, 2, 3, 4, 5, 6]));
+        unwrap!(mgr.connect(handle, peer.addr, LeConnRole::Peripheral, ConnParams::new()));
+        let mut inner = test_inner(peer.addr);
+        inner.pairing_sm = None;
+        let mut bonds: heapless::Vec<BondInformation, 4> = heapless::Vec::new();
+        let events = Channel::<NoopRawMutex, SecurityEventData, 3>::new();
+        let cmd = SmpCommand {
+            command: Command::PairingRequest,
+            payload: &PAIRING_REQUEST,
+            handle,
+            peer_identity: peer,
+        };
+        let (result, started) = unwrap!(mgr.with_connected_handle(handle, |storage| {
+            let result = inner.handle_peripheral(&mut bonds, &events, &cmd, mgr, storage);
+            Ok((result, inner.pairing_sm.is_some()))
+        }));
+        assert_eq!(result, Err(Error::Security(Reason::PairingNotSupported)));
+        assert!(!started);
+    }
+
+    #[test]
     fn non_pairable_connection_refuses_pairing_request() {
         let peer = Identity::from(Address::random([0x14, 2, 3, 4, 5, 6]));
         let (result, started) = pairing_request_result(ConnHandle::new(6), peer, Some(false));
