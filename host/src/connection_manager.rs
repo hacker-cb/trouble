@@ -108,6 +108,8 @@ struct State {
     default_link_credits: usize,
     #[cfg(feature = "security")]
     default_pairable: bool,
+    #[cfg(feature = "security")]
+    default_bondable: bool,
 }
 
 type EventChannel = Channel<NoopRawMutex, ConnectionEvent, { config::CONNECTION_EVENT_QUEUE_SIZE }>;
@@ -146,6 +148,8 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 default_link_credits: 0,
                 #[cfg(feature = "security")]
                 default_pairable: true,
+                #[cfg(feature = "security")]
+                default_bondable: false,
             }),
             connections,
             #[cfg(feature = "per-connection-address")]
@@ -587,6 +591,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                     // Set here, as the link comes up: a Pairing Request can
                     // arrive before the connection is accepted.
                     storage.pairable = state.default_pairable;
+                    storage.bondable = state.default_bondable;
                 }
                 #[cfg(feature = "security")]
                 {
@@ -688,6 +693,12 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     #[cfg(feature = "security")]
     pub(crate) fn set_default_pairable(&self, pairable: bool) {
         self.state.borrow_mut().default_pairable = pairable;
+    }
+
+    /// Whether connections made from now on start bondable.
+    #[cfg(feature = "security")]
+    pub(crate) fn set_default_bondable(&self, bondable: bool) {
+        self.state.borrow_mut().default_bondable = bondable;
     }
 
     pub(crate) fn set_link_credits(&self, credits: usize) {

@@ -969,6 +969,19 @@ impl<'stack, C: Controller, P: PacketPool> Stack<'stack, C, P> {
         self.host_state.connections.set_default_pairable(pairable);
     }
 
+    /// Set whether connections made from now on start bondable.
+    ///
+    /// A connection takes this value as its link comes up, before it is accepted, so a
+    /// Pairing Request in the first connection event is answered with it; change it per
+    /// connection afterwards with [`Connection::set_bondable`]. Connections already made
+    /// keep theirs. The default is `false`.
+    ///
+    /// Only relevant if the feature `security` is enabled.
+    #[cfg(feature = "security")]
+    pub fn set_default_bondable(&self, bondable: bool) {
+        self.host_state.connections.set_default_bondable(bondable);
+    }
+
     /// Set a fixed passkey to use for PassKey Entry pairing (DisplayOnly).
     ///
     /// When set, this passkey will be displayed to the user instead of a randomly generated one.

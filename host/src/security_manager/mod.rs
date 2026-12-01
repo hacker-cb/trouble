@@ -1601,6 +1601,32 @@ mod tests {
     }
 
     #[test]
+    fn connection_takes_the_default_bondable_as_it_comes_up() {
+        let mgr = setup_manager();
+        let handle = ConnHandle::new(10);
+        unwrap!(mgr.connect(
+            handle,
+            Address::random([0x19, 2, 3, 4, 5, 6]),
+            LeConnRole::Peripheral,
+            ConnParams::new()
+        ));
+        assert!(!unwrap!(
+            mgr.with_connected_handle(handle, |storage| Ok(storage.bondable))
+        ));
+        mgr.set_default_bondable(true);
+        let handle = ConnHandle::new(11);
+        unwrap!(mgr.connect(
+            handle,
+            Address::random([0x1a, 2, 3, 4, 5, 6]),
+            LeConnRole::Peripheral,
+            ConnParams::new()
+        ));
+        assert!(unwrap!(
+            mgr.with_connected_handle(handle, |storage| Ok(storage.bondable))
+        ));
+    }
+
+    #[test]
     fn pairing_request_before_accept_is_refused_when_not_pairable_by_default() {
         let mgr = setup_manager();
         mgr.set_default_pairable(false);
