@@ -421,9 +421,22 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
 
     pub(crate) fn request_handle_disconnect(&self, handle: ConnHandle, reason: DisconnectReason) {
         if let Some(mut entry) = self.connection_by_handle_mut(handle) {
-            if entry.state == ConnectionState::Connected && handle == entry.handle {
-                entry.state = ConnectionState::DisconnectRequest(reason);
-                self.state.borrow_mut().disconnect_waker.wake();
+            if handle != entry.handle {
+                return;
+            }
+            match entry.state {
+                ConnectionState::Connected => {
+                    entry.state = ConnectionState::DisconnectRequest(reason);
+                    self.state.borrow_mut().disconnect_waker.wake();
+                }
+                // Not accepted yet: `accept` still hands it out, as a link that is going, so
+                // whoever waits for it learns of it — a connection that vanished before then
+                // would leave an advertiser waiting for good, and the controller has stopped
+                // advertising for the connection it made.
+                ConnectionState::Connecting => {
+                    entry.unaccepted = Unaccepted::Drop(reason);
+                }
+                _ => {}
             }
         }
     }
@@ -516,7 +529,18 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     pub(crate) fn disconnected(&self, h: ConnHandle, reason: Status) -> Result<(), Error> {
         for storage in self.connections.borrow_mut().iter_mut() {
             if h == storage.handle && storage.state != ConnectionState::Disconnected {
+                // Gone before `accept` handed it out: kept for `accept`, which hands it out
+                // disconnected, rather than freed unseen (see `request_handle_disconnect`).
+                let unaccepted = storage.state == ConnectionState::Connecting;
                 storage.disconnect(reason);
+                if unaccepted {
+                    storage.unaccepted = Unaccepted::Gone;
+                    let mut state = self.state.borrow_mut();
+                    match storage.role {
+                        LeConnRole::Central => state.central_waker.wake(),
+                        LeConnRole::Peripheral => state.peripheral_waker.wake(),
+                    }
+                }
                 #[cfg(feature = "security")]
                 self.security_manager.disconnect(storage);
                 return Ok(());
@@ -555,8 +579,19 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         let default_credits = state.default_link_credits;
         let default_att_mtu = self.default_att_mtu();
 
-        for (idx, storage) in self.connections.borrow_mut().iter_mut().enumerate() {
-            if ConnectionState::Disconnected == storage.state && storage.refcount == 0 {
+        let mut connections = self.connections.borrow_mut();
+        let free = |storage: &ConnectionStorage<P::Packet>| {
+            ConnectionState::Disconnected == storage.state && storage.refcount == 0
+        };
+        // A slot whose connection went before it was accepted is taken last: `accept` has yet to
+        // hand that one out.
+        let slot = connections
+            .iter()
+            .position(|storage| free(storage) && storage.unaccepted == Unaccepted::No)
+            .or_else(|| connections.iter().position(free));
+        for (idx, storage) in connections.iter_mut().enumerate() {
+            if Some(idx) == slot {
+                storage.unaccepted = Unaccepted::No;
                 storage.events.clear();
                 storage.reassembly.clear();
                 storage.state = ConnectionState::Connecting;
@@ -632,7 +667,9 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         }
         core::mem::drop(state);
         for (idx, storage) in self.connections.borrow_mut().iter_mut().enumerate() {
-            if let ConnectionState::Connecting = storage.state {
+            // A connection not accepted yet, or one that went before it was (`disconnected`).
+            let gone = storage.state == ConnectionState::Disconnected && storage.unaccepted == Unaccepted::Gone;
+            if storage.state == ConnectionState::Connecting || gone {
                 let handle = storage.handle;
                 let r = storage.role;
                 #[cfg(feature = "per-connection-address")]
@@ -642,26 +679,23 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                         continue;
                     }
                 }
-                if r == role {
-                    if !peers.is_empty() {
-                        for peer in peers.iter() {
-                            if storage.peer_identity.match_address(peer) {
-                                storage.state = ConnectionState::Connected;
-                                debug!("[link][poll_accept] connection accepted: state: {:?}", storage);
-                                assert_eq!(storage.refcount, 0);
-                                storage.inc_ref();
-                                return Poll::Ready(Connection::new(idx as u8, self));
-                            }
+                if r == role && (peers.is_empty() || peers.iter().any(|peer| storage.peer_identity.match_address(peer)))
+                {
+                    assert_eq!(storage.refcount, 0);
+                    match core::mem::replace(&mut storage.unaccepted, Unaccepted::No) {
+                        Unaccepted::No => storage.state = ConnectionState::Connected,
+                        // The link goes as it is accepted: the caller gets it, and its
+                        // `Disconnected` event follows.
+                        Unaccepted::Drop(reason) => {
+                            storage.state = ConnectionState::DisconnectRequest(reason);
+                            self.state.borrow_mut().disconnect_waker.wake();
                         }
-                    } else {
-                        storage.state = ConnectionState::Connected;
-                        assert_eq!(storage.refcount, 0);
-                        debug!("[link][poll_accept] connection accepted: state: {:?}", storage);
-
-                        assert_eq!(storage.refcount, 0);
-                        storage.inc_ref();
-                        return Poll::Ready(Connection::new(idx as u8, self));
+                        // Gone already: its `Disconnected` event is queued.
+                        Unaccepted::Gone => {}
                     }
+                    debug!("[link][poll_accept] connection accepted: state: {:?}", storage);
+                    storage.inc_ref();
+                    return Poll::Ready(Connection::new(idx as u8, self));
                 }
             }
         }
@@ -1293,6 +1327,19 @@ impl<P> DisconnectRequest<'_, P> {
         }
     }
 }
+/// What became of a connection before `accept` handed it out: it is handed out all the same,
+/// so whoever waits for it learns of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub(crate) enum Unaccepted {
+    /// Nothing: accepted as connected.
+    No,
+    /// An inbound PDU of it was lost: it is disconnected as it is accepted.
+    Drop(DisconnectReason),
+    /// It disconnected: accepted as it is, its `Disconnected` event queued.
+    Gone,
+}
+
 pub struct ConnectionStorage<P> {
     pub state: ConnectionState,
     pub handle: ConnHandle,
@@ -1313,6 +1360,8 @@ pub struct ConnectionStorage<P> {
     pub acl_send_locked: bool,
     pub acl_send_lock_waker: WakerRegistration,
     pub refcount: u8,
+    /// What became of the connection before `accept` handed it out.
+    pub(crate) unaccepted: Unaccepted,
     #[cfg(feature = "connection-metrics")]
     pub metrics: Metrics,
     #[cfg(feature = "security")]
@@ -1441,6 +1490,7 @@ impl<P> ConnectionStorage<P> {
             acl_send_locked: false,
             acl_send_lock_waker: WakerRegistration::new(),
             refcount: 0,
+            unaccepted: Unaccepted::No,
             #[cfg(feature = "connection-metrics")]
             metrics: Metrics::new(),
             #[cfg(feature = "security")]
@@ -1553,7 +1603,8 @@ impl<P> core::fmt::Debug for ConnectionStorage<P> {
             .field("handle", &self.handle)
             .field("role", &self.role)
             .field("peer_identity", &self.peer_identity)
-            .field("refcount", &self.refcount);
+            .field("refcount", &self.refcount)
+            .field("unaccepted", &self.unaccepted);
         #[cfg(feature = "connection-metrics")]
         let d = d.field("metrics", &self.metrics);
         d.finish()
@@ -1731,6 +1782,135 @@ pub(crate) mod tests {
         assert_eq!(mgr.exchange_att_mtu(ConnHandle::new(7), 22), 23);
         assert_eq!(mgr.exchange_att_mtu(ConnHandle::new(7), 23), 23);
         assert!(mgr.exchange_att_mtu(ConnHandle::new(7), 100) >= 23);
+    }
+
+    #[test]
+    fn a_pdu_lost_before_accept_drops_the_link_as_it_is_accepted() {
+        let mgr = setup();
+        unwrap!(mgr.connect(
+            ConnHandle::new(3),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        // The receive path lost an inbound PDU of the link (a full queue) before anyone
+        // accepted it.
+        mgr.request_handle_disconnect(ConnHandle::new(3), DisconnectReason::RemoteUserTerminatedConn);
+        // Nothing goes before it is accepted ...
+        assert!(mgr.poll_disconnecting(None).is_pending());
+        // ... and `accept` still hands it out, as a link that is going.
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected the connection to be handed out");
+        };
+        assert_eq!(conn.handle(), ConnHandle::new(3));
+        assert!(!conn.is_connected());
+        let Poll::Ready(req) = mgr.poll_disconnecting(None) else {
+            panic!("expected the link to be disconnected");
+        };
+        assert_eq!(req.handle(), ConnHandle::new(3));
+        assert_eq!(req.reason(), DisconnectReason::RemoteUserTerminatedConn);
+        req.confirm(false);
+        unwrap!(mgr.disconnected(ConnHandle::new(3), Status::UNSPECIFIED));
+        assert!(matches!(block_on(conn.next()), ConnectionEvent::Disconnected { .. }));
+        drop(conn);
+        // The slot is free for the next connection, which is accepted as connected.
+        unwrap!(mgr.connect(
+            ConnHandle::new(4),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_2)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected the next connection to be accepted");
+        };
+        assert!(conn.is_connected());
+        assert!(mgr.poll_disconnecting(None).is_pending());
+    }
+
+    #[test]
+    fn a_pdu_lost_after_accept_drops_the_link_at_once() {
+        let mgr = setup();
+        unwrap!(mgr.connect(
+            ConnHandle::new(5),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected the connection to be accepted");
+        };
+        assert!(conn.is_connected());
+        mgr.request_handle_disconnect(ConnHandle::new(5), DisconnectReason::RemoteUserTerminatedConn);
+        let Poll::Ready(req) = mgr.poll_disconnecting(None) else {
+            panic!("expected the link to be disconnected");
+        };
+        assert_eq!(req.handle(), ConnHandle::new(5));
+    }
+
+    #[test]
+    fn a_connection_gone_before_accept_is_still_handed_out() {
+        let mgr = setup();
+        unwrap!(mgr.connect(
+            ConnHandle::new(6),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        // The central left before anyone accepted the connection.
+        unwrap!(mgr.disconnected(ConnHandle::new(6), Status::UNSPECIFIED));
+        // A new connection takes another slot: the first is kept for `accept`.
+        unwrap!(mgr.connect(
+            ConnHandle::new(7),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_2)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        let Poll::Ready(gone) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected the gone connection to be handed out");
+        };
+        assert_eq!(gone.handle(), ConnHandle::new(6));
+        assert!(!gone.is_connected());
+        assert!(matches!(block_on(gone.next()), ConnectionEvent::Disconnected { .. }));
+        // Nothing to disconnect: it went already.
+        assert!(mgr.poll_disconnecting(None).is_pending());
+        let Poll::Ready(next) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected the next connection to be accepted");
+        };
+        assert_eq!(next.handle(), ConnHandle::new(7));
+        assert!(next.is_connected());
+        drop(gone);
+        drop(next);
+    }
+
+    #[test]
+    fn a_slot_kept_for_accept_is_taken_when_no_other_is_free() {
+        let mgr = setup();
+        // Three slots: one kept for `accept`, two in use.
+        for handle in 0..3 {
+            unwrap!(mgr.connect(
+                ConnHandle::new(handle),
+                Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+                LeConnRole::Peripheral,
+                ConnParams::new(),
+            ));
+        }
+        unwrap!(mgr.disconnected(ConnHandle::new(0), Status::UNSPECIFIED));
+        // Nobody accepted it, and the controller made another connection: it takes the slot
+        // rather than be refused.
+        unwrap!(mgr.connect(
+            ConnHandle::new(9),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_2)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        let mut accepted = std::vec::Vec::new();
+        while let Poll::Ready(conn) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) {
+            assert!(conn.is_connected());
+            accepted.push(conn);
+        }
+        let mut handles: std::vec::Vec<_> = accepted.iter().map(|conn| conn.handle().raw()).collect();
+        handles.sort_unstable();
+        assert_eq!(handles, [1, 2, 9]);
     }
 
     #[test]
