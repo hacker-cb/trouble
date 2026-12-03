@@ -108,6 +108,9 @@ struct State {
     /// ACL data packets the controller can still take: its buffers, shared by every link
     /// (LE Read Buffer Size), less the packets of any link it holds.
     free_credits: usize,
+    /// The number the next connection takes: a grant is matched to the connection it was taken
+    /// on, whatever slot or handle a later one gets.
+    next_generation: u32,
     #[cfg(feature = "security")]
     default_pairable: bool,
     #[cfg(feature = "security")]
@@ -148,6 +151,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 peripheral_waker: WakerRegistration::new(),
                 disconnect_waker: WakerRegistration::new(),
                 free_credits: 0,
+                next_generation: 0,
                 #[cfg(feature = "security")]
                 default_pairable: true,
                 #[cfg(feature = "security")]
@@ -423,9 +427,6 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
 
     pub(crate) fn request_handle_disconnect(&self, handle: ConnHandle, reason: DisconnectReason) {
         if let Some(mut entry) = self.connection_by_handle_mut(handle) {
-            if handle != entry.handle {
-                return;
-            }
             match entry.state {
                 ConnectionState::Connected => {
                     entry.state = ConnectionState::DisconnectRequest(reason);
@@ -459,6 +460,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                     handle: storage.handle,
                     reason,
                     connections: self.connections,
+                    state: &self.state,
                 });
             }
         }
@@ -534,17 +536,15 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             if h == storage.handle && storage.state != ConnectionState::Disconnected {
                 // Gone before `accept` handed it out: kept for `accept`, which hands it out
                 // disconnected, rather than freed unseen (see `request_handle_disconnect`).
-                let unaccepted = storage.state == ConnectionState::Connecting;
+                // A central's connect waits for its own connection and gives up on its own; a
+                // peripheral's advertiser has nothing else to wake it.
+                let unaccepted = storage.state == ConnectionState::Connecting && storage.role == LeConnRole::Peripheral;
                 // The controller flushed whatever it held of the link: its buffers are free again.
-                flushed = Some(core::mem::take(&mut storage.link_credits));
+                flushed = Some(core::mem::take(&mut storage.held_credits));
                 storage.disconnect(reason);
                 if unaccepted {
                     storage.unaccepted = Unaccepted::Gone;
-                    let mut state = self.state.borrow_mut();
-                    match storage.role {
-                        LeConnRole::Central => state.central_waker.wake(),
-                        LeConnRole::Peripheral => state.peripheral_waker.wake(),
-                    }
+                    self.state.borrow_mut().peripheral_waker.wake();
                 }
                 #[cfg(feature = "security")]
                 self.security_manager.disconnect(storage);
@@ -597,60 +597,62 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             .iter()
             .position(|storage| free(storage) && storage.unaccepted == Unaccepted::No)
             .or_else(|| connections.iter().position(free));
-        for (idx, storage) in connections.iter_mut().enumerate() {
-            if Some(idx) == slot {
-                storage.unaccepted = Unaccepted::No;
-                storage.events.clear();
-                storage.reassembly.clear();
-                storage.state = ConnectionState::Connecting;
-                storage.link_credits = 0;
-                storage.acl_send_locked = false;
-                storage.att_mtu = None;
-                storage.handle = handle;
-                #[cfg(feature = "security")]
-                let identity = self
-                    .security_manager
-                    .get_peer_bond_information(&peer_addr.into())
-                    .map(|bond| bond.identity)
-                    .unwrap_or(peer_addr.into());
-                #[cfg(not(feature = "security"))]
-                let identity = Identity::from(peer_addr);
-                storage.peer_identity = identity;
-                #[cfg(feature = "per-connection-address")]
-                {
-                    storage.adv_handle = None;
-                    storage.local_address = None;
-                }
-                storage.role = role;
-                storage.params = params;
-                #[cfg(feature = "subrating")]
-                {
-                    storage.subrating_params = None;
-                }
-                #[cfg(feature = "security")]
-                {
-                    storage.bond_rejected = false;
-                    storage.smp_timeout = false;
-                    // Set here, as the link comes up: a Pairing Request can
-                    // arrive before the connection is accepted.
-                    storage.pairable = state.default_pairable;
-                    storage.bondable = state.default_bondable;
-                }
-                #[cfg(feature = "security")]
-                {
-                    storage.resolvable_addrs = resolvable_addrs;
-                }
-
-                match role {
-                    LeConnRole::Central => {
-                        state.central_waker.wake();
-                    }
-                    LeConnRole::Peripheral => {
-                        state.peripheral_waker.wake();
-                    }
-                }
-                return Ok(());
+        if let Some(idx) = slot {
+            let storage = &mut connections[idx];
+            state.next_generation = state.next_generation.wrapping_add(1);
+            storage.generation = state.next_generation;
+            storage.unaccepted = Unaccepted::No;
+            storage.events.clear();
+            storage.reassembly.clear();
+            storage.state = ConnectionState::Connecting;
+            // Nothing of the last connection's is in the controller any more.
+            state.free_credits += core::mem::take(&mut storage.held_credits);
+            storage.acl_send_locked = false;
+            storage.att_mtu = None;
+            storage.handle = handle;
+            #[cfg(feature = "security")]
+            let identity = self
+                .security_manager
+                .get_peer_bond_information(&peer_addr.into())
+                .map(|bond| bond.identity)
+                .unwrap_or(peer_addr.into());
+            #[cfg(not(feature = "security"))]
+            let identity = Identity::from(peer_addr);
+            storage.peer_identity = identity;
+            #[cfg(feature = "per-connection-address")]
+            {
+                storage.adv_handle = None;
+                storage.local_address = None;
             }
+            storage.role = role;
+            storage.params = params;
+            #[cfg(feature = "subrating")]
+            {
+                storage.subrating_params = None;
+            }
+            #[cfg(feature = "security")]
+            {
+                storage.bond_rejected = false;
+                storage.smp_timeout = false;
+                // Set here, as the link comes up: a Pairing Request can
+                // arrive before the connection is accepted.
+                storage.pairable = state.default_pairable;
+                storage.bondable = state.default_bondable;
+            }
+            #[cfg(feature = "security")]
+            {
+                storage.resolvable_addrs = resolvable_addrs;
+            }
+
+            match role {
+                LeConnRole::Central => {
+                    state.central_waker.wake();
+                }
+                LeConnRole::Peripheral => {
+                    state.peripheral_waker.wake();
+                }
+            }
+            return Ok(());
         }
         warn!("[link][connect] no available slot found for handle {:?}", handle);
         Err(Error::NotFound)
@@ -747,7 +749,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     pub(crate) fn set_link_credits(&self, credits: usize) {
         self.state.borrow_mut().free_credits = credits;
         for storage in self.connections.borrow_mut().iter_mut() {
-            storage.link_credits = 0;
+            storage.held_credits = 0;
         }
     }
 
@@ -782,9 +784,15 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         let mut released = None;
         for storage in self.connections.borrow_mut().iter_mut() {
             match storage.state {
-                ConnectionState::Connecting | ConnectionState::Connected if handle == storage.handle => {
-                    let completed = packets.min(storage.link_credits);
-                    storage.link_credits -= completed;
+                // A link on its way out still has packets the controller reports as it sends them.
+                ConnectionState::Connecting
+                | ConnectionState::Connected
+                | ConnectionState::DisconnectRequest(_)
+                | ConnectionState::Disconnecting(_)
+                    if handle == storage.handle =>
+                {
+                    let completed = packets.min(storage.held_credits);
+                    storage.held_credits -= completed;
                     released = Some(completed);
                     break;
                 }
@@ -1283,6 +1291,8 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         self.connection_mut(index).prepare_write.clear();
     }
 
+    /// Whether `handle` is a connection and the controller can take `n` more packets — of any
+    /// link: the buffers are shared.
     pub(crate) fn has_link_credits(&self, handle: ConnHandle, n: usize) -> bool {
         self.connection_by_handle(handle).is_some() && self.state.borrow().free_credits >= n
     }
@@ -1295,15 +1305,20 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         }
     }
 
-    pub(crate) fn return_link_credits(&self, handle: ConnHandle, packets: usize) {
-        let returned = match self.connection_by_handle_mut(handle) {
-            Some(mut storage) => {
-                let returned = packets.min(storage.link_credits);
-                storage.link_credits -= returned;
-                returned
+    /// Packets a grant took on `handle`'s connection `generation` and never sent. A connection
+    /// that ended gave back what it held already; a later one on the same handle is not it.
+    pub(crate) fn return_link_credits(&self, handle: ConnHandle, generation: u32, packets: usize) {
+        let mut returned = 0;
+        for storage in self.connections.borrow_mut().iter_mut() {
+            if storage.handle == handle
+                && storage.generation == generation
+                && storage.state != ConnectionState::Disconnected
+            {
+                returned = packets.min(storage.held_credits);
+                storage.held_credits -= returned;
+                break;
             }
-            None => 0,
-        };
+        }
         self.release_credits(returned);
     }
 }
@@ -1336,6 +1351,7 @@ pub struct DisconnectRequest<'a, P> {
     handle: ConnHandle,
     reason: DisconnectReason,
     connections: &'a RefCell<[ConnectionStorage<P>]>,
+    state: &'a RefCell<State>,
 }
 
 impl<P> DisconnectRequest<'_, P> {
@@ -1359,7 +1375,15 @@ impl<P> DisconnectRequest<'_, P> {
             return;
         }
         if force {
+            // Gone without a Disconnection Complete: what the controller held of it is free.
+            let held = core::mem::take(&mut storage.held_credits);
             storage.disconnect(Status::UNSPECIFIED);
+            if held > 0 {
+                self.state.borrow_mut().free_credits += held;
+                for storage in connections.iter_mut() {
+                    storage.link_credit_waker.wake();
+                }
+            }
         } else {
             storage.state = ConnectionState::Disconnecting(self.reason);
         }
@@ -1393,11 +1417,16 @@ pub struct ConnectionStorage<P> {
     #[cfg(feature = "subrating")]
     pub subrating_params: Option<SubratingParams>,
     pub att_mtu: Option<NonZeroU16>,
-    pub link_credits: usize,
+    /// ACL data packets of this link the controller holds: taken from the shared pool as they
+    /// are sent, back as the controller reports them completed or the link ends.
+    pub held_credits: usize,
     pub link_credit_waker: WakerRegistration,
     pub acl_send_locked: bool,
     pub acl_send_lock_waker: WakerRegistration,
     pub refcount: u8,
+    /// Which connection this is, of every one the manager has held: a grant taken on one never
+    /// returns packets to a later one, which may get the same handle.
+    pub(crate) generation: u32,
     /// What became of the connection before `accept` handed it out.
     pub(crate) unaccepted: Unaccepted,
     #[cfg(feature = "connection-metrics")]
@@ -1523,11 +1552,12 @@ impl<P> ConnectionStorage<P> {
             #[cfg(feature = "subrating")]
             subrating_params: None,
             att_mtu: None,
-            link_credits: 0,
+            held_credits: 0,
             link_credit_waker: WakerRegistration::new(),
             acl_send_locked: false,
             acl_send_lock_waker: WakerRegistration::new(),
             refcount: 0,
+            generation: 0,
             unaccepted: Unaccepted::No,
             #[cfg(feature = "connection-metrics")]
             metrics: Metrics::new(),
@@ -1648,7 +1678,7 @@ impl<P> defmt::Format for ConnectionStorage<P> {
             "state = {}, conn = {}, flow = {}",
             self.state,
             self.handle,
-            self.link_credits,
+            self.held_credits,
         );
 
         defmt::write!(
@@ -1702,8 +1732,13 @@ impl<'a, P: PacketPool> AclSendLock<'a, P> {
             Poll::Ready(Err(Error::Disconnected))
         } else if self.manager.take_credits(packets) {
             // Held by this link until the controller reports them sent.
-            storage.link_credits += packets;
-            Poll::Ready(Ok(PacketGrant::new(self.handle, self.manager, packets)))
+            storage.held_credits += packets;
+            Poll::Ready(Ok(PacketGrant::new(
+                self.handle,
+                storage.generation,
+                self.manager,
+                packets,
+            )))
         } else {
             #[cfg(feature = "connection-metrics")]
             storage.metrics.blocked_send();
@@ -1725,14 +1760,16 @@ impl<P: PacketPool> Drop for AclSendLock<'_, P> {
 
 pub struct PacketGrant<'a, P: PacketPool> {
     handle: ConnHandle,
+    generation: u32,
     manager: &'a ConnectionManager<'a, P>,
     packets: usize,
 }
 
 impl<'a, P: PacketPool> PacketGrant<'a, P> {
-    fn new(handle: ConnHandle, manager: &'a ConnectionManager<'a, P>, packets: usize) -> Self {
+    fn new(handle: ConnHandle, generation: u32, manager: &'a ConnectionManager<'a, P>, packets: usize) -> Self {
         Self {
             handle,
+            generation,
             manager,
             packets,
         }
@@ -1752,7 +1789,8 @@ impl<'a, P: PacketPool> PacketGrant<'a, P> {
 impl<P: PacketPool> Drop for PacketGrant<'_, P> {
     fn drop(&mut self) {
         if self.packets > 0 {
-            self.manager.return_link_credits(self.handle, self.packets);
+            self.manager
+                .return_link_credits(self.handle, self.generation, self.packets);
         }
     }
 }
@@ -2028,6 +2066,69 @@ pub(crate) mod tests {
         unwrap!(mgr.confirm_sent(ConnHandle::new(1), 5));
         unwrap!(grant(mgr, 2, 1)).confirm(1);
         assert!(grant(mgr, 1, 1).is_none());
+    }
+
+    #[test]
+    fn a_link_dropped_without_a_disconnection_complete_frees_its_buffers() {
+        let (mgr, _conns) = two_links(2);
+        unwrap!(grant(mgr, 1, 2)).confirm(2);
+        mgr.request_handle_disconnect(ConnHandle::new(1), DisconnectReason::RemoteUserTerminatedConn);
+        let Poll::Ready(req) = mgr.poll_disconnecting(None) else {
+            panic!("expected the link to be disconnected");
+        };
+        // The controller no longer knows the handle: the link is forced down, and no completion
+        // or Disconnection Complete will report its packets.
+        req.confirm(true);
+        unwrap!(grant(mgr, 2, 2)).confirm(2);
+    }
+
+    #[test]
+    fn a_link_on_its_way_out_returns_what_the_controller_sends() {
+        let (mgr, _conns) = two_links(2);
+        unwrap!(grant(mgr, 1, 2)).confirm(2);
+        mgr.request_handle_disconnect(ConnHandle::new(1), DisconnectReason::RemoteUserTerminatedConn);
+        assert!(grant(mgr, 2, 1).is_none());
+        // Its packets go out before the link does.
+        unwrap!(mgr.confirm_sent(ConnHandle::new(1), 2));
+        unwrap!(grant(mgr, 2, 2)).confirm(2);
+    }
+
+    #[test]
+    fn a_grant_outliving_its_link_leaves_the_next_on_its_handle_alone() {
+        let (mgr, _conns) = two_links(2);
+        let mut old = unwrap!(grant(mgr, 1, 2));
+        old.confirm(1);
+        // The link ends while the grant is still held; the controller hands its handle to a new
+        // link, which sends one packet.
+        unwrap!(mgr.disconnected(ConnHandle::new(1), Status::UNSPECIFIED));
+        unwrap!(mgr.connect(
+            ConnHandle::new(1),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        let Poll::Ready(_new) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected the new link to be accepted");
+        };
+        unwrap!(grant(mgr, 1, 1)).confirm(1);
+        // The old grant's unsent packet goes back from nobody: the new link still holds its own.
+        drop(old);
+        unwrap!(grant(mgr, 2, 1)).confirm(1);
+        assert!(grant(mgr, 2, 1).is_none());
+    }
+
+    #[test]
+    fn a_centrals_connection_gone_before_accept_frees_its_slot() {
+        let mgr = setup();
+        unwrap!(mgr.connect(
+            ConnHandle::new(4),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Central,
+            ConnParams::new(),
+        ));
+        unwrap!(mgr.disconnected(ConnHandle::new(4), Status::UNSPECIFIED));
+        // A central's connect gives up on its own: nothing is kept for it.
+        assert!(mgr.poll_accept(LeConnRole::Central, &[], None).is_pending());
     }
 
     #[test]
