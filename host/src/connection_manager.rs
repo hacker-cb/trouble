@@ -457,6 +457,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             if let ConnectionState::DisconnectRequest(reason) = storage.state {
                 return Poll::Ready(DisconnectRequest {
                     index: idx,
+                    generation: storage.generation,
                     handle: storage.handle,
                     reason,
                     connections: self.connections,
@@ -545,6 +546,9 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 if unaccepted {
                     storage.unaccepted = Unaccepted::Gone;
                     self.state.borrow_mut().peripheral_waker.wake();
+                } else {
+                    // A mark left from before is of no connection now: the slot is free.
+                    storage.unaccepted = Unaccepted::No;
                 }
                 #[cfg(feature = "security")]
                 self.security_manager.disconnect(storage);
@@ -755,13 +759,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
 
     /// `packets` of the controller's buffers are free again: every link waiting for one may go.
     fn release_credits(&self, packets: usize) {
-        if packets == 0 {
-            return;
-        }
-        self.state.borrow_mut().free_credits += packets;
-        for storage in self.connections.borrow_mut().iter_mut() {
-            storage.link_credit_waker.wake();
-        }
+        release(&self.state, &mut self.connections.borrow_mut(), packets);
     }
 
     /// Takes `packets` of the controller's buffers for a link, where it has them free.
@@ -1348,6 +1346,7 @@ impl<'d, P: PacketPool> Iterator for ConnectedIter<'d, P> {
 
 pub struct DisconnectRequest<'a, P> {
     index: usize,
+    generation: u32,
     handle: ConnHandle,
     reason: DisconnectReason,
     connections: &'a RefCell<[ConnectionStorage<P>]>,
@@ -1371,24 +1370,32 @@ impl<P> DisconnectRequest<'_, P> {
         // set state = Disconnected; in that case we must NOT overwrite it
         // back to Disconnecting, or the slot becomes unreusable
         // (`state == Disconnected && refcount == 0` is the reuse check).
-        if !matches!(storage.state, ConnectionState::DisconnectRequest(_)) {
+        // Nor apply it to a later connection that took the slot meanwhile.
+        if !matches!(storage.state, ConnectionState::DisconnectRequest(_)) || storage.generation != self.generation {
             return;
         }
         if force {
             // Gone without a Disconnection Complete: what the controller held of it is free.
             let held = core::mem::take(&mut storage.held_credits);
             storage.disconnect(Status::UNSPECIFIED);
-            if held > 0 {
-                self.state.borrow_mut().free_credits += held;
-                for storage in connections.iter_mut() {
-                    storage.link_credit_waker.wake();
-                }
-            }
+            release(self.state, &mut connections, held);
         } else {
             storage.state = ConnectionState::Disconnecting(self.reason);
         }
     }
 }
+/// `packets` of the controller's buffers are free again: back to the pool, and every link waiting
+/// for one may go.
+fn release<P>(state: &RefCell<State>, connections: &mut [ConnectionStorage<P>], packets: usize) {
+    if packets == 0 {
+        return;
+    }
+    state.borrow_mut().free_credits += packets;
+    for storage in connections.iter_mut() {
+        storage.link_credit_waker.wake();
+    }
+}
+
 /// What became of a connection before `accept` handed it out: it is handed out all the same,
 /// so whoever waits for it learns of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1779,7 +1786,12 @@ impl<'a, P: PacketPool> PacketGrant<'a, P> {
         self.packets = self.packets.saturating_sub(sent);
         #[cfg(feature = "connection-metrics")]
         {
-            if let Some(mut storage) = self.manager.connection_by_handle_mut(self.handle) {
+            let generation = self.generation;
+            if let Some(mut storage) = self
+                .manager
+                .connection_by_handle_mut(self.handle)
+                .filter(|storage| storage.generation == generation)
+            {
                 storage.metrics.sent(sent);
             }
         }
