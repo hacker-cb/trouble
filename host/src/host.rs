@@ -1437,7 +1437,11 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                         );
 
                         match e {
-                            Error::InvalidState | Error::Disconnected => {
+                            // A PDU lost for want of room — a full GATT queue, no packet
+                            // to reassemble it in — leaves the link with a hole in the
+                            // peer's stream or a request nobody answers: it goes, and
+                            // the peer sees it and connects again.
+                            Error::InvalidState | Error::Disconnected | Error::OutOfMemory => {
                                 warn!("[host] requesting {:?} to be disconnected", acl.handle());
                                 host.state.connections.log_status(true);
                                 host.state.connections.request_handle_disconnect(
