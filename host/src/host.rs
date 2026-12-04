@@ -2726,8 +2726,7 @@ mod tests {
             [start, rest]
         }
 
-        /// Whether the link was asked to go.
-        /// Whether the link is being dropped, for want of resources.
+        /// Whether the link was asked to go, for want of resources.
         fn dropping(ble: &BleHost<'_, MockController, TestPool>) -> bool {
             match ble.connections().poll_disconnecting(None) {
                 Poll::Ready(request) => {
