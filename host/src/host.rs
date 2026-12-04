@@ -767,13 +767,17 @@ where
         true
     }
 
-    /// Asks for the link to be disconnected.
-    fn drop_link(&self, handle: ConnHandle) {
+    /// Asks for the link to be disconnected, for `reason`.
+    fn drop_link(&self, handle: ConnHandle, reason: DisconnectReason) {
         warn!("[host] requesting {:?} to be disconnected", handle);
         self.state.connections.log_status(true);
-        self.state
-            .connections
-            .request_handle_disconnect(handle, DisconnectReason::RemoteUserTerminatedConn);
+        self.state.connections.request_handle_disconnect(handle, reason);
+    }
+
+    /// Asks for the link to be disconnected because an inbound PDU it cannot
+    /// do without found no room: the host ran out of resources, not the user.
+    fn drop_link_low_resources(&self, handle: ConnHandle) {
+        self.drop_link(handle, DisconnectReason::RemoteDeviceTerminatedConnLowResources);
     }
 
     /// An inbound PDU that found no packet in the pool, which every link
@@ -792,7 +796,7 @@ where
         }
         let request = channel == L2CAP_CID_ATT && data.first().is_some_and(|&op| att::decode_error_code(op).is_some());
         if request {
-            self.drop_link(handle);
+            self.drop_link_low_resources(handle);
         }
         Err(Error::OutOfMemory)
     }
@@ -1009,7 +1013,7 @@ where
                     self.state
                         .connections
                         .try_outbound(acl.handle(), Pdu::new(packet, len))
-                        .inspect_err(|_| self.drop_link(handle))?;
+                        .inspect_err(|_| self.drop_link_low_resources(handle))?;
                 } else if let Ok(att::Att::Server(AttServer::Response(att::AttRsp::ExchangeMtu { mtu }))) = a {
                     debug!("[host] remote agreed att MTU of {}", mtu);
                     self.state.connections.exchange_att_mtu(acl.handle(), mtu);
@@ -1028,7 +1032,7 @@ where
                             // sees it and connects again.
                             self.state.connections.post_gatt(acl.handle(), pdu).inspect_err(|e| {
                                 if *e == Error::OutOfMemory {
-                                    self.drop_link(handle);
+                                    self.drop_link_low_resources(handle);
                                 }
                             })?;
                         }
@@ -1081,7 +1085,7 @@ where
                                 self.state
                                     .connections
                                     .try_outbound(acl.handle(), Pdu::new(packet, len))
-                                    .inspect_err(|_| self.drop_link(handle))?;
+                                    .inspect_err(|_| self.drop_link_low_resources(handle))?;
                             }
                         }
                     }
@@ -1492,7 +1496,7 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                         );
 
                         if drops_link(&e) {
-                            host.drop_link(acl.handle());
+                            host.drop_link(acl.handle(), DisconnectReason::RemoteUserTerminatedConn);
                         }
 
                         let mut m = host.state.metrics.borrow_mut();
@@ -2723,8 +2727,18 @@ mod tests {
         }
 
         /// Whether the link was asked to go.
+        /// Whether the link is being dropped, for want of resources.
         fn dropping(ble: &BleHost<'_, MockController, TestPool>) -> bool {
-            ble.connections().poll_disconnecting(None).is_ready()
+            match ble.connections().poll_disconnecting(None) {
+                Poll::Ready(request) => {
+                    assert_eq!(
+                        request.reason(),
+                        DisconnectReason::RemoteDeviceTerminatedConnLowResources
+                    );
+                    true
+                }
+                Poll::Pending => false,
+            }
         }
 
         /// ATT Write Command to handle 3.
