@@ -61,6 +61,9 @@ impl<P> AssembledPacket<P> {
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) struct PacketReassembly<P> {
     state: Option<State<P>>,
+    /// The start of the PDU under way was dropped: its continuations are
+    /// dropped too, up to the next start.
+    discarding: bool,
 }
 
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -88,7 +91,10 @@ pub(crate) struct AssemblyState {
 
 impl<P> PacketReassembly<P> {
     pub const fn new() -> Self {
-        Self { state: None }
+        Self {
+            state: None,
+            discarding: false,
+        }
     }
 
     /// Initializes a reassembly.
@@ -118,6 +124,23 @@ impl<P> PacketReassembly<P> {
     /// Deletes any reassemblies for the disconnected handle.
     pub fn clear(&mut self) {
         let _ = self.state.take();
+        self.discarding = false;
+    }
+
+    /// Drops the rest of a PDU whose start was dropped: its continuations
+    /// are [`discarding`](Self::discarding) until the next start.
+    pub fn discard(&mut self) {
+        self.discarding = true;
+    }
+
+    /// Whether continuations are dropped: the start of their PDU was.
+    pub fn discarding(&self) -> bool {
+        self.discarding
+    }
+
+    /// A PDU starts: whatever was dropped before it is over.
+    pub fn start(&mut self) {
+        self.discarding = false;
     }
 
     /// Returns whether or not there is a reassembly in progress.

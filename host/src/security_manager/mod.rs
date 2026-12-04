@@ -1365,6 +1365,50 @@ mod tests {
         }
     }
 
+    /// A pairing that finds the bond table full fails with Pairing Failed, and only the pairing
+    /// fails: nothing asks for the link to go.
+    #[test]
+    fn a_full_bond_table_fails_the_pairing_and_keeps_the_link() {
+        let mut bonds: heapless::Vec<BondInformation, 2> = heapless::Vec::new();
+        for i in 0..2 {
+            unwrap!(bonds.push(BondInformation::new(
+                Identity::from(Address::random([0x20 + i, 2, 3, 4, 5, 6])),
+                LongTermKey::new(u128::from(i)),
+                SecurityLevel::EncryptedAuthenticated,
+                true,
+            )));
+        }
+        let new = BondInformation::new(
+            Identity::from(Address::random([0x30, 2, 3, 4, 5, 6])),
+            LongTermKey::new(9),
+            SecurityLevel::EncryptedAuthenticated,
+            true,
+        );
+        let result = add_bond(&mut bonds, new);
+        assert_eq!(result, Err(Error::OutOfMemory));
+
+        let mgr = setup_manager();
+        let handle = ConnHandle::new(2);
+        unwrap!(mgr.connect(
+            handle,
+            Address::random([0x30, 2, 3, 4, 5, 6]),
+            LeConnRole::Peripheral,
+            ConnParams::new()
+        ));
+        unwrap!(mgr.with_connected_handle(handle, |storage| {
+            unwrap!(mgr.security_manager.handle_security_error(mgr, storage, &result));
+            Ok(())
+        }));
+        // L2CAP header (length 2, CID 6), then Pairing Failed (0x05), reason Unspecified Reason (0x08).
+        let core::task::Poll::Ready((sent, pdu)) = embassy_futures::poll_once(mgr.outbound()) else {
+            panic!("no Pairing Failed");
+        };
+        assert_eq!(sent, handle);
+        assert_eq!(pdu.as_ref(), &[2, 0, 0x06, 0, 0x05, 0x08]);
+        assert!(mgr.poll_disconnecting(None).is_pending());
+        assert!(mgr.is_handle_connected(handle));
+    }
+
     #[test]
     fn encryption_success_uses_bond_when_pairing_sm_is_for_other_peer() {
         let mgr = setup_manager();

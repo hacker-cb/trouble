@@ -767,12 +767,46 @@ where
         true
     }
 
+    /// Asks for the link to be disconnected.
+    fn drop_link(&self, handle: ConnHandle) {
+        warn!("[host] requesting {:?} to be disconnected", handle);
+        self.state.connections.log_status(true);
+        self.state
+            .connections
+            .request_handle_disconnect(handle, DisconnectReason::RemoteUserTerminatedConn);
+    }
+
+    /// An inbound PDU that found no packet in the pool, which every link
+    /// shares — likely held by another link's traffic. An ATT request goes
+    /// unanswered, and no further transaction is allowed on a bearer whose
+    /// transaction timed out (Core Vol 3 Part F §3.3.3): its link goes now
+    /// rather than dead in 30 s. Anything else is dropped and the link lives;
+    /// the continuations of a fragmented one are dropped with it.
+    fn lost_to_pool(&self, handle: ConnHandle, channel: u16, data: &[u8], fragmented: bool) -> Result<(), Error> {
+        warn!("[host] no memory for packets on channel {}", channel);
+        if fragmented {
+            self.state.connections.reassembly(handle, |p| {
+                p.discard();
+                Ok(())
+            })?;
+        }
+        let request = channel == L2CAP_CID_ATT && data.first().is_some_and(|&op| att::decode_error_code(op).is_some());
+        if request {
+            self.drop_link(handle);
+        }
+        Err(Error::OutOfMemory)
+    }
+
     pub(crate) fn handle_acl(&self, acl: AclPacket<'_>, event_handler: &dyn EventHandler) -> Result<(), Error> {
         self.state.connections.received(acl.handle())?;
         let handle = acl.handle();
         let (header, pdu) = match acl.boundary_flag() {
             AclPacketBoundary::FirstFlushable => {
                 let (header, data) = L2capHeader::from_hci_bytes(acl.data())?;
+                self.state.connections.reassembly(handle, |p| {
+                    p.start();
+                    Ok(())
+                })?;
 
                 // Ignore channels we don't support
                 if header.channel < L2CAP_CID_DYN_START
@@ -846,8 +880,7 @@ where
                     }
 
                     let Some(packet) = P::allocate() else {
-                        warn!("[host] no memory for packets on channel {}", header.channel);
-                        return Err(Error::OutOfMemory);
+                        return self.lost_to_pool(handle, header.channel, data, true);
                     };
                     self.state.connections.reassembly(acl.handle(), |p| {
                         p.init(header.channel, header.length, packet)?;
@@ -906,8 +939,7 @@ where
                         }
 
                         let Some(packet) = P::allocate() else {
-                            warn!("[host] no memory for packets on channel {}", header.channel);
-                            return Err(Error::OutOfMemory);
+                            return self.lost_to_pool(handle, header.channel, data, false);
                         };
                         let result = self.state.connections.reassembly(acl.handle(), |p| {
                             p.init(header.channel, header.length, packet)?;
@@ -925,6 +957,10 @@ where
                 trace!("[host] inbound l2cap len = {}", acl.data().len(),);
                 // Get the existing fragment
                 if let Some((header, p)) = self.state.connections.reassembly(acl.handle(), |p| {
+                    // The rest of a PDU whose start was dropped (`lost_to_pool`).
+                    if p.discarding() {
+                        return Ok(None);
+                    }
                     if !p.in_progress() {
                         warn!(
                             "[host] unexpected continuation fragment of length {} for handle {}: {:?}",
@@ -969,9 +1005,11 @@ where
 
                     debug!("[host] agreed att MTU of {}", mtu);
                     let len = w.len();
+                    // A request left unanswered: see `lost_to_pool`.
                     self.state
                         .connections
-                        .try_outbound(acl.handle(), Pdu::new(packet, len))?;
+                        .try_outbound(acl.handle(), Pdu::new(packet, len))
+                        .inspect_err(|_| self.drop_link(handle))?;
                 } else if let Ok(att::Att::Server(AttServer::Response(att::AttRsp::ExchangeMtu { mtu }))) = a {
                     debug!("[host] remote agreed att MTU of {}", mtu);
                     self.state.connections.exchange_att_mtu(acl.handle(), mtu);
@@ -984,7 +1022,15 @@ where
                             self.state.connections.signal_indication_confirmation(acl.handle());
                         }
                         Ok(att::Att::Client(_)) => {
-                            self.state.connections.post_gatt(acl.handle(), pdu)?;
+                            // The link's own queue is full: its client sent more than the
+                            // server took. The PDU is lost — a hole in the client's stream
+                            // or a request nobody answers — and the link goes; the client
+                            // sees it and connects again.
+                            self.state.connections.post_gatt(acl.handle(), pdu).inspect_err(|e| {
+                                if *e == Error::OutOfMemory {
+                                    self.drop_link(handle);
+                                }
+                            })?;
                         }
                         Ok(att::Att::Server(AttServer::Unsolicited(att::AttUns::Indicate { .. }))) => {
                             // Per BLE spec, ATT_HANDLE_VALUE_CFM must always be sent in response
@@ -1031,9 +1077,11 @@ where
                                 w.write_hci(&l2cap)?;
                                 w.write(rsp)?;
                                 let len = w.len();
+                                // A request left unanswered: see `lost_to_pool`.
                                 self.state
                                     .connections
-                                    .try_outbound(acl.handle(), Pdu::new(packet, len))?;
+                                    .try_outbound(acl.handle(), Pdu::new(packet, len))
+                                    .inspect_err(|_| self.drop_link(handle))?;
                             }
                         }
                     }
@@ -1396,6 +1444,13 @@ impl<'d, C: Controller, P: PacketPool> Runner<'d, C, P> {
     }
 }
 
+/// Whether an error from `handle_acl` drops its link: one that leaves the peer's stream broken.
+/// A PDU lost for want of room is `handle_acl`'s to weigh: it drops the link where the loss
+/// leaves it broken, not on every `OutOfMemory` (the packet pool is every link's).
+fn drops_link(e: &Error) -> bool {
+    matches!(e, Error::InvalidState | Error::Disconnected)
+}
+
 impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
     /// Run the receive loop that polls the controller for events.
     pub async fn run(&mut self) -> Result<(), BleHostError<C::Error>>
@@ -1436,20 +1491,8 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                             e
                         );
 
-                        match e {
-                            // A PDU lost for want of room — a full GATT queue, no packet
-                            // to reassemble it in — leaves the link with a hole in the
-                            // peer's stream or a request nobody answers: it goes, and
-                            // the peer sees it and connects again.
-                            Error::InvalidState | Error::Disconnected | Error::OutOfMemory => {
-                                warn!("[host] requesting {:?} to be disconnected", acl.handle());
-                                host.state.connections.log_status(true);
-                                host.state.connections.request_handle_disconnect(
-                                    acl.handle(),
-                                    DisconnectReason::RemoteUserTerminatedConn,
-                                );
-                            }
-                            _ => {}
+                        if drops_link(&e) {
+                            host.drop_link(acl.handle());
                         }
 
                         let mut m = host.state.metrics.borrow_mut();
@@ -2535,5 +2578,312 @@ mod tests {
         // Security Request, AuthReq bonding
         let security_request: &[u8] = &[0x0b, 0x01];
         assert_smp_answered_with_pairing_not_supported(LeConnRole::Central, true, &[security_request]);
+    }
+
+    /// The tests of when an inbound PDU lost for want of room drops its link: a pool that runs
+    /// dry on demand, and a peripheral connection, accepted.
+    #[cfg(all(feature = "peripheral", feature = "gatt"))]
+    mod lost_pdu {
+        extern crate std;
+
+        use core::cell::Cell;
+
+        use bt_hci::param::{AddrKind, BdAddr};
+
+        use super::*;
+        use crate::mock_controller::MockController;
+        use crate::{Address, HostResources};
+
+        std::thread_local! {
+            static DRY: Cell<bool> = const { Cell::new(false) };
+        }
+
+        /// Packets on the heap, so no test drains another's pool: none while `DRY` is set on
+        /// this thread.
+        struct TestPool;
+
+        struct TestPacket(std::boxed::Box<[u8; 251]>);
+
+        impl AsRef<[u8]> for TestPacket {
+            fn as_ref(&self) -> &[u8] {
+                &self.0[..]
+            }
+        }
+
+        impl AsMut<[u8]> for TestPacket {
+            fn as_mut(&mut self) -> &mut [u8] {
+                &mut self.0[..]
+            }
+        }
+
+        impl crate::Packet for TestPacket {}
+
+        impl PacketPool for TestPool {
+            type Packet = TestPacket;
+            const MTU: usize = 251;
+            fn allocate() -> Option<TestPacket> {
+                (!DRY.with(Cell::get)).then(|| TestPacket(std::boxed::Box::new([0; 251])))
+            }
+            fn capacity() -> usize {
+                16
+            }
+        }
+
+        struct Handler;
+        impl EventHandler for Handler {}
+
+        struct Dry;
+        impl Dry {
+            fn new() -> Self {
+                DRY.with(|d| d.set(true));
+                Self
+            }
+        }
+        impl Drop for Dry {
+            fn drop(&mut self) {
+                DRY.with(|d| d.set(false));
+            }
+        }
+
+        const CONN_RAW: u16 = 33;
+
+        /// A host with one peripheral connection, accepted unless `accept` is false.
+        fn with_link(accept: bool, f: impl FnOnce(&BleHost<'_, MockController, TestPool>)) {
+            let mut resources: HostResources<TestPool, 2, 2> = HostResources::new();
+            let builder = crate::new(MockController::new(), &mut resources);
+            let ble = BleHost::new(
+                builder.controller.as_ref().unwrap(),
+                builder.host_state.as_ref().unwrap(),
+            );
+            ble.connections()
+                .connect(
+                    ConnHandle::new(CONN_RAW),
+                    Address::new(AddrKind::RANDOM, BdAddr::new([1, 2, 3, 4, 5, 0xc0])),
+                    LeConnRole::Peripheral,
+                    ConnParams::new(),
+                )
+                .unwrap();
+            let _connection = accept.then(|| {
+                let Poll::Ready(connection) = ble.connections().poll_accept(LeConnRole::Peripheral, &[], None) else {
+                    panic!("connection not accepted");
+                };
+                connection
+            });
+            f(&ble);
+        }
+
+        /// An ACL packet of `handle` carrying `payload` on `channel`, all of it in one fragment.
+        fn single(ble: &BleHost<'_, MockController, TestPool>, channel: u16, payload: &[u8]) -> Result<(), Error> {
+            let mut data = std::vec![0u8; 4];
+            data[..2].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+            data[2..4].copy_from_slice(&channel.to_le_bytes());
+            data.extend_from_slice(payload);
+            ble.handle_acl(
+                AclPacket::new(
+                    ConnHandle::new(CONN_RAW),
+                    AclPacketBoundary::FirstFlushable,
+                    AclBroadcastFlag::PointToPoint,
+                    &data,
+                ),
+                &Handler,
+            )
+        }
+
+        /// `payload` on `channel` cut after `first` bytes into a start and a continuation.
+        fn fragmented(
+            ble: &BleHost<'_, MockController, TestPool>,
+            channel: u16,
+            payload: &[u8],
+            first: usize,
+        ) -> [Result<(), Error>; 2] {
+            let mut data = std::vec![0u8; 4];
+            data[..2].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+            data[2..4].copy_from_slice(&channel.to_le_bytes());
+            data.extend_from_slice(payload);
+            let (start, rest) = data.split_at(4 + first);
+            let start = ble.handle_acl(
+                AclPacket::new(
+                    ConnHandle::new(CONN_RAW),
+                    AclPacketBoundary::FirstFlushable,
+                    AclBroadcastFlag::PointToPoint,
+                    start,
+                ),
+                &Handler,
+            );
+            let rest = ble.handle_acl(
+                AclPacket::new(
+                    ConnHandle::new(CONN_RAW),
+                    AclPacketBoundary::Continuing,
+                    AclBroadcastFlag::PointToPoint,
+                    rest,
+                ),
+                &Handler,
+            );
+            [start, rest]
+        }
+
+        /// Whether the link was asked to go.
+        fn dropping(ble: &BleHost<'_, MockController, TestPool>) -> bool {
+            ble.connections().poll_disconnecting(None).is_ready()
+        }
+
+        /// ATT Write Command to handle 3.
+        const WRITE_COMMAND: [u8; 5] = [0x52, 3, 0, 0xaa, 0xbb];
+        /// ATT Write Request to handle 3.
+        const WRITE_REQUEST: [u8; 5] = [0x12, 3, 0, 0xaa, 0xbb];
+
+        #[test]
+        fn a_full_gatt_queue_drops_the_link() {
+            with_link(true, |ble| {
+                for i in 0..crate::config::L2CAP_RX_QUEUE_SIZE {
+                    assert_eq!(single(ble, L2CAP_CID_ATT, &WRITE_COMMAND), Ok(()), "PDU {i}");
+                }
+                assert!(!dropping(ble));
+                assert_eq!(single(ble, L2CAP_CID_ATT, &WRITE_COMMAND), Err(Error::OutOfMemory));
+                assert!(dropping(ble));
+            });
+        }
+
+        #[test]
+        fn a_full_gatt_queue_marks_a_link_not_accepted_yet() {
+            with_link(false, |ble| {
+                for _ in 0..crate::config::L2CAP_RX_QUEUE_SIZE {
+                    single(ble, L2CAP_CID_ATT, &WRITE_COMMAND).unwrap();
+                }
+                assert_eq!(single(ble, L2CAP_CID_ATT, &WRITE_COMMAND), Err(Error::OutOfMemory));
+                // Accepted, it goes.
+                let Poll::Ready(_connection) = ble.connections().poll_accept(LeConnRole::Peripheral, &[], None) else {
+                    panic!("connection not accepted");
+                };
+                assert!(dropping(ble));
+            });
+        }
+
+        #[test]
+        fn a_command_the_pool_had_no_room_for_is_dropped_and_the_link_lives() {
+            with_link(true, |ble| {
+                {
+                    let _dry = Dry::new();
+                    assert_eq!(single(ble, L2CAP_CID_ATT, &WRITE_COMMAND), Err(Error::OutOfMemory));
+                }
+                assert!(!dropping(ble));
+                assert_eq!(single(ble, L2CAP_CID_ATT, &WRITE_COMMAND), Ok(()));
+            });
+        }
+
+        #[test]
+        fn the_rest_of_a_command_whose_start_was_dropped_is_dropped_too() {
+            with_link(true, |ble| {
+                let command = [0x52, 3, 0, 1, 2, 3, 4, 5, 6, 7];
+                {
+                    let _dry = Dry::new();
+                    assert_eq!(
+                        fragmented(ble, L2CAP_CID_ATT, &command, 4),
+                        [Err(Error::OutOfMemory), Ok(())]
+                    );
+                }
+                assert!(!dropping(ble));
+                // The next PDU is reassembled as ever.
+                assert_eq!(fragmented(ble, L2CAP_CID_ATT, &command, 4), [Ok(()), Ok(())]);
+                assert!(!dropping(ble));
+            });
+        }
+
+        #[test]
+        fn a_request_the_pool_had_no_room_for_drops_the_link() {
+            with_link(true, |ble| {
+                let _dry = Dry::new();
+                assert_eq!(single(ble, L2CAP_CID_ATT, &WRITE_REQUEST), Err(Error::OutOfMemory));
+                assert!(dropping(ble));
+            });
+        }
+
+        #[test]
+        fn a_fragmented_request_the_pool_had_no_room_for_drops_the_link() {
+            with_link(true, |ble| {
+                let _dry = Dry::new();
+                let request = [0x12, 3, 0, 1, 2, 3, 4, 5, 6, 7];
+                assert_eq!(fragmented(ble, L2CAP_CID_ATT, &request, 4)[0], Err(Error::OutOfMemory));
+                assert!(dropping(ble));
+            });
+        }
+
+        /// Fills the queue of PDUs to the controller.
+        fn fill_outbound(ble: &BleHost<'_, MockController, TestPool>) {
+            loop {
+                let packet = TestPool::allocate().unwrap();
+                if ble
+                    .connections()
+                    .try_outbound(ConnHandle::new(CONN_RAW), Pdu::new(packet, 0))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+
+        #[test]
+        fn an_exchange_mtu_answer_with_no_room_to_go_drops_the_link() {
+            with_link(true, |ble| {
+                fill_outbound(ble);
+                // Exchange MTU Request, client MTU 247.
+                assert_eq!(single(ble, L2CAP_CID_ATT, &[0x02, 247, 0]), Err(Error::OutOfMemory));
+                assert!(dropping(ble));
+            });
+        }
+
+        #[test]
+        fn an_error_answer_with_no_room_to_go_drops_the_link() {
+            with_link(true, |ble| {
+                fill_outbound(ble);
+                // A Read Request too short to decode is answered with an error.
+                assert_eq!(single(ble, L2CAP_CID_ATT, &[0x0a, 3]), Err(Error::OutOfMemory));
+                assert!(dropping(ble));
+            });
+        }
+
+        #[test]
+        fn only_a_broken_stream_drops_the_link_in_the_rx_runner() {
+            assert!(drops_link(&Error::InvalidState));
+            assert!(drops_link(&Error::Disconnected));
+            assert!(!drops_link(&Error::OutOfMemory));
+        }
+
+        /// A handle the controller gave again while a connection that had it waits, gone, for
+        /// `accept`: the new connection's PDUs reach it, not the old one.
+        #[test]
+        fn a_handle_given_again_before_accept_reaches_the_new_connection() {
+            with_link(false, |ble| {
+                ble.connections()
+                    .disconnected(ConnHandle::new(CONN_RAW), Status::SUCCESS)
+                    .unwrap();
+                ble.connections()
+                    .connect(
+                        ConnHandle::new(CONN_RAW),
+                        Address::new(AddrKind::RANDOM, BdAddr::new([2, 2, 3, 4, 5, 0xc0])),
+                        LeConnRole::Peripheral,
+                        ConnParams::new(),
+                    )
+                    .unwrap();
+                assert_eq!(single(ble, L2CAP_CID_ATT, &WRITE_COMMAND), Ok(()));
+                // Both are handed out: the gone one first, from its slot, then the new one.
+                let mut accepted = std::vec::Vec::new();
+                while let Poll::Ready(c) = ble.connections().poll_accept(LeConnRole::Peripheral, &[], None) {
+                    accepted.push(c);
+                }
+                assert_eq!(accepted.len(), 2);
+                let peers: std::vec::Vec<_> = accepted.iter().map(|c| c.peer_identity().addr).collect();
+                assert!(peers.contains(&Address::new(AddrKind::RANDOM, BdAddr::new([2, 2, 3, 4, 5, 0xc0]))));
+                let live: std::vec::Vec<_> = accepted.iter().filter(|c| c.is_connected()).collect();
+                assert_eq!(live.len(), 1);
+                assert_eq!(
+                    live[0].peer_identity().addr,
+                    Address::new(AddrKind::RANDOM, BdAddr::new([2, 2, 3, 4, 5, 0xc0]))
+                );
+                // The write went into the new connection's queue.
+                let index = live[0].index();
+                assert!(embassy_futures::poll_once(ble.connections().next_gatt(index)).is_ready());
+            });
+        }
     }
 }
