@@ -648,10 +648,13 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 storage.resolvable_addrs = ResolvablePrivateAddrs {
                     // A private address the host resolved itself, the controller's resolving
                     // list not holding the bond (no privacy): kept as the controller would have
-                    // reported it, since pairing (f5, f6) takes the address on the air.
-                    peer: resolvable_addrs
-                        .peer
-                        .or((identity.addr != peer_addr).then_some(peer_addr.addr)),
+                    // reported it, since pairing (f5, f6) takes the address on the air. Only a
+                    // resolvable private address: a public one whose bytes another bond's IRK
+                    // happens to resolve would go to pairing as a random address.
+                    peer: resolvable_addrs.peer.or((identity.addr != peer_addr
+                        && peer_addr.kind == AddrKind::RANDOM
+                        && peer_addr.addr.raw()[5] >> 6 == 0b01)
+                        .then_some(peer_addr.addr)),
                     ..resolvable_addrs
                 };
             }
@@ -2241,6 +2244,32 @@ pub(crate) mod tests {
         assert_eq!(mgr.connection(0).peer_identity.addr, identity.addr);
         assert_eq!(mgr.connection(0).resolvable_addrs.peer, None);
         assert_eq!(mgr.connection(1).resolvable_addrs.peer, None);
+    }
+
+    /// A public address whose bytes a bond's IRK resolves is no private address: it is not kept
+    /// for pairing as one.
+    #[cfg(feature = "security")]
+    #[test]
+    fn a_public_address_an_irk_resolves_is_not_kept_as_private() {
+        use crate::security_manager::{BondInformation, IdentityResolvingKey, LongTermKey};
+
+        let mgr = setup();
+        let irk = unwrap!(IdentityResolvingKey::new(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10));
+        unwrap!(mgr.security_manager.add_bond_information(BondInformation::new(
+            Identity {
+                addr: Address::new(AddrKind::PUBLIC, BdAddr::new(ADDR_2)),
+                irk: Some(irk),
+            },
+            LongTermKey::new(0x55),
+            SecurityLevel::Encrypted,
+            true,
+        )));
+        // The bytes of a private address the IRK makes, on the air as a public address.
+        let public = Address::new(AddrKind::PUBLIC, BdAddr::new(irk.generate_resolvable_address()));
+
+        unwrap!(mgr.connect(ConnHandle::new(0), public, LeConnRole::Peripheral, ConnParams::new()));
+
+        assert_eq!(mgr.connection(0).resolvable_addrs.peer, None);
     }
 
     #[test]
