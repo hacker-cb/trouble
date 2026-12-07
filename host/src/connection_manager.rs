@@ -645,7 +645,15 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
             }
             #[cfg(feature = "security")]
             {
-                storage.resolvable_addrs = resolvable_addrs;
+                storage.resolvable_addrs = ResolvablePrivateAddrs {
+                    // A private address the host resolved itself, the controller's resolving
+                    // list not holding the bond (no privacy): kept as the controller would have
+                    // reported it, since pairing (f5, f6) takes the address on the air.
+                    peer: resolvable_addrs
+                        .peer
+                        .or((identity.addr != peer_addr).then_some(peer_addr.addr)),
+                    ..resolvable_addrs
+                };
             }
 
             match role {
@@ -2163,6 +2171,76 @@ pub(crate) mod tests {
         );
 
         handle.disconnect();
+    }
+
+    /// A bonded peer's private address the host resolved — the controller reporting it as it was
+    /// on the air — is kept for pairing, and the connection names the bond's identity.
+    #[cfg(feature = "security")]
+    #[test]
+    fn a_private_address_the_host_resolved_is_kept_for_pairing() {
+        use crate::security_manager::{BondInformation, IdentityResolvingKey, LongTermKey};
+
+        let mgr = setup();
+        let irk = unwrap!(IdentityResolvingKey::new(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10));
+        let identity = Identity {
+            addr: Address::new(AddrKind::PUBLIC, BdAddr::new(ADDR_2)),
+            irk: Some(irk),
+        };
+        unwrap!(mgr.security_manager.add_bond_information(BondInformation::new(
+            identity,
+            LongTermKey::new(0x55),
+            SecurityLevel::Encrypted,
+            true,
+        )));
+        let rpa = BdAddr::new(irk.generate_resolvable_address());
+
+        unwrap!(mgr.connect(
+            ConnHandle::new(0),
+            Address::new(AddrKind::RANDOM, rpa),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+
+        let storage = mgr.connection(0);
+        assert_eq!(storage.peer_identity.addr, identity.addr);
+        assert_eq!(storage.resolvable_addrs.peer, Some(rpa));
+    }
+
+    /// A peer that connects from its identity address, or with no bond, has no private address
+    /// to keep.
+    #[cfg(feature = "security")]
+    #[test]
+    fn an_identity_address_keeps_no_private_address() {
+        use crate::security_manager::{BondInformation, IdentityResolvingKey, LongTermKey};
+
+        let mgr = setup();
+        let identity = Identity {
+            addr: Address::new(AddrKind::PUBLIC, BdAddr::new(ADDR_2)),
+            irk: IdentityResolvingKey::new(0x1234),
+        };
+        unwrap!(mgr.security_manager.add_bond_information(BondInformation::new(
+            identity,
+            LongTermKey::new(0x55),
+            SecurityLevel::Encrypted,
+            true,
+        )));
+
+        unwrap!(mgr.connect(
+            ConnHandle::new(0),
+            identity.addr,
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        unwrap!(mgr.connect(
+            ConnHandle::new(1),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+
+        assert_eq!(mgr.connection(0).peer_identity.addr, identity.addr);
+        assert_eq!(mgr.connection(0).resolvable_addrs.peer, None);
+        assert_eq!(mgr.connection(1).resolvable_addrs.peer, None);
     }
 
     #[test]
