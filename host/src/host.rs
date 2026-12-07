@@ -381,9 +381,21 @@ where
         &self.state.scan_timeout
     }
 
+    /// Queue a change of the controller's resolving list, for the runner to apply when advertising,
+    /// scanning and connecting are all idle.
+    ///
+    /// Only with privacy enabled: without it the list stays empty and address resolution in the
+    /// controller off, as the start-up sync leaves them. An entry added later would turn resolution
+    /// on with an all-zero local IRK and, on a controller that does not know `LE Set Privacy Mode`,
+    /// in network privacy mode, where the controller ignores a bonded peer that connects from its
+    /// identity address (Bluetooth Core Vol 6, Part B, §4.7). The host resolves a bonded peer's
+    /// private addresses from its bond's IRK either way.
     #[cfg(feature = "security")]
-    pub(crate) fn resolving_list_state(&self) -> &RefCell<ResolvingListSignal> {
-        &self.state.resolving_list_state
+    pub(crate) fn update_resolving_list(&self, update: ResolvingListUpdate) {
+        // `is_privacy_enabled`, which needs the controller's bound.
+        if self.state.connections.security_manager.get_local_irk().is_some() {
+            self.state.resolving_list_state.borrow_mut().push(update);
+        }
     }
 
     #[cfg(feature = "security")]
@@ -2442,6 +2454,57 @@ mod tests {
         assert!(matches!(
             ble.state.resolving_list_state.borrow().state,
             Some(ResolvingListUpdate::FullSync)
+        ));
+    }
+
+    /// A bond, added or removed, and a pairing's bond queue no resolving list update without privacy:
+    /// the controller's list stays empty and its address resolution off.
+    #[cfg(feature = "security")]
+    #[test]
+    fn no_resolving_list_update_without_privacy() {
+        use crate::mock_controller::MockController;
+        use crate::prelude::{BondInformation, DefaultPacketPool, IdentityResolvingKey, LongTermKey, SecurityLevel};
+        use crate::{Address, HostResources, Identity};
+
+        let mut resources: HostResources<DefaultPacketPool, 2, 2> = HostResources::new();
+        let stack = crate::new(MockController::new(), &mut resources).build();
+        let identity = Identity {
+            addr: Address::random([1, 2, 3, 4, 5, 0xC6]),
+            irk: IdentityResolvingKey::new(0x1234),
+        };
+        let bond = BondInformation::new(identity, LongTermKey::new(0x5678), SecurityLevel::Encrypted, true);
+
+        stack.add_bond_information(bond).unwrap();
+        assert!(stack.host().state.resolving_list_state.borrow().state.is_none());
+        stack.remove_bond_information(identity).unwrap();
+        assert!(stack.host().state.resolving_list_state.borrow().state.is_none());
+        // A pairing's bond goes through the same call (`SecurityEventData::BondAdded`).
+        stack.host().update_resolving_list(ResolvingListUpdate::Add(identity));
+        assert!(stack.host().state.resolving_list_state.borrow().state.is_none());
+    }
+
+    /// With privacy, a bond added queues its resolving list update for the runner.
+    #[cfg(feature = "security")]
+    #[test]
+    fn resolving_list_update_with_privacy() {
+        use crate::mock_controller::MockController;
+        use crate::prelude::{BondInformation, DefaultPacketPool, IdentityResolvingKey, LongTermKey, SecurityLevel};
+        use crate::{Address, HostResources, Identity};
+
+        let mut resources: HostResources<DefaultPacketPool, 2, 2> = HostResources::new();
+        let stack = crate::new(MockController::new(), &mut resources)
+            .enable_privacy(unwrap!(IdentityResolvingKey::new(0x9abc)))
+            .build();
+        let identity = Identity {
+            addr: Address::random([1, 2, 3, 4, 5, 0xC6]),
+            irk: IdentityResolvingKey::new(0x1234),
+        };
+        let bond = BondInformation::new(identity, LongTermKey::new(0x5678), SecurityLevel::Encrypted, true);
+
+        stack.add_bond_information(bond).unwrap();
+        assert!(matches!(
+            stack.host().state.resolving_list_state.borrow().state,
+            Some(ResolvingListUpdate::Add(i)) if i == identity
         ));
     }
 

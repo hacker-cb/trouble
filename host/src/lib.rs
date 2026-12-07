@@ -1094,10 +1094,11 @@ impl<'stack, C: Controller, P: PacketPool> Stack<'stack, C, P> {
     #[cfg(feature = "security")]
     /// Add bond information for a peer device.
     ///
-    /// After bonds are added or removed (either directly or via pairing), the controller's
-    /// resolving list is updated automatically the next time advertising, scanning, and
-    /// connecting are all idle. Applications should ensure periodic idle windows to allow
-    /// resolving list updates to take effect.
+    /// With privacy enabled, after bonds are added or removed (either directly or via pairing),
+    /// the controller's resolving list is updated automatically the next time advertising,
+    /// scanning, and connecting are all idle. Applications should ensure periodic idle windows to
+    /// allow resolving list updates to take effect. Without privacy the controller's resolving
+    /// list stays empty, and the host resolves bonded peers' private addresses itself.
     pub fn add_bond_information(&self, bond_information: BondInformation) -> Result<(), Error> {
         let identity = bond_information.identity;
         let result = self
@@ -1108,9 +1109,7 @@ impl<'stack, C: Controller, P: PacketPool> Stack<'stack, C, P> {
         #[cfg(feature = "security")]
         if result.is_ok() {
             self.host()
-                .resolving_list_state()
-                .borrow_mut()
-                .push(crate::host::ResolvingListUpdate::Add(identity));
+                .update_resolving_list(crate::host::ResolvingListUpdate::Add(identity));
         }
         result
     }
@@ -1118,10 +1117,11 @@ impl<'stack, C: Controller, P: PacketPool> Stack<'stack, C, P> {
     #[cfg(feature = "security")]
     /// Remove a bonded device.
     ///
-    /// After bonds are added or removed (either directly or via pairing), the controller's
-    /// resolving list is updated automatically the next time advertising, scanning, and
-    /// connecting are all idle. Applications should ensure periodic idle windows to allow
-    /// resolving list updates to take effect.
+    /// With privacy enabled, after bonds are added or removed (either directly or via pairing),
+    /// the controller's resolving list is updated automatically the next time advertising,
+    /// scanning, and connecting are all idle. Applications should ensure periodic idle windows to
+    /// allow resolving list updates to take effect. Without privacy the controller's resolving
+    /// list stays empty, and the host resolves bonded peers' private addresses itself.
     pub fn remove_bond_information(&self, identity: Identity) -> Result<(), Error> {
         let result = self
             .host()
@@ -1131,9 +1131,7 @@ impl<'stack, C: Controller, P: PacketPool> Stack<'stack, C, P> {
         #[cfg(feature = "security")]
         if result.is_ok() {
             self.host()
-                .resolving_list_state()
-                .borrow_mut()
-                .push(crate::host::ResolvingListUpdate::Remove(identity));
+                .update_resolving_list(crate::host::ResolvingListUpdate::Remove(identity));
         }
         result
     }
