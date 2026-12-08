@@ -155,6 +155,9 @@ pub enum GattConnectionEvent<'stack, 'server, P: PacketPool> {
     /// The peer has lost its bond.
     BondLost,
     #[cfg(feature = "security")]
+    /// The peer asked to encrypt with a long term key the host does not hold, and was refused.
+    LongTermKeyMissing,
+    #[cfg(feature = "security")]
     /// The link is now encrypted.
     Encrypted {
         /// Security level achieved by the encryption.
@@ -307,6 +310,9 @@ impl<'stack, 'server, P: PacketPool> GattConnection<'stack, 'server, P> {
 
                 #[cfg(feature = "security")]
                 ConnectionEvent::BondLost => GattConnectionEvent::BondLost,
+
+                #[cfg(feature = "security")]
+                ConnectionEvent::LongTermKeyMissing => GattConnectionEvent::LongTermKeyMissing,
 
                 #[cfg(feature = "security")]
                 ConnectionEvent::Encrypted { security_level, bond } => {

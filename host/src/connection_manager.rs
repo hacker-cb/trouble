@@ -1172,6 +1172,19 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         Ok(())
     }
 
+    /// Tells the link `handle` that its peer asked to encrypt with a long term key this host does
+    /// not hold and was refused: it may be a bonded peer this host no longer recognises. A link
+    /// already gone, or one whose event queue is full, is not told.
+    #[cfg(feature = "security")]
+    fn report_missing_ltk(&self, handle: ConnHandle) {
+        let _ = self.with_connected_handle(handle, |storage| {
+            storage
+                .events
+                .try_send(ConnectionEvent::LongTermKeyMissing)
+                .map_err(|_| Error::OutOfMemory)
+        });
+    }
+
     #[cfg(feature = "security")]
     pub(crate) async fn handle_security_event<'h, C>(
         &self,
@@ -1211,6 +1224,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                     } else {
                         warn!("[host] Long term key request, no long term key");
                         host.command(LeLongTermKeyRequestNegativeReply::new(handle)).await?;
+                        self.report_missing_ltk(handle);
                     }
                 } else {
                     warn!("[host] Long term key request, unknown peer");
@@ -1872,6 +1886,29 @@ pub(crate) mod tests {
         assert_eq!(mgr.exchange_att_mtu(ConnHandle::new(7), 22), 23);
         assert_eq!(mgr.exchange_att_mtu(ConnHandle::new(7), 23), 23);
         assert!(mgr.exchange_att_mtu(ConnHandle::new(7), 100) >= 23);
+    }
+
+    /// A long term key request the host refused for want of a key reaches the link's events; one
+    /// for a link already gone is dropped.
+    #[cfg(feature = "security")]
+    #[test]
+    fn a_refused_long_term_key_request_is_reported_to_the_link() {
+        let mgr = setup();
+        unwrap!(mgr.connect(
+            ConnHandle::new(4),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+        mgr.report_missing_ltk(ConnHandle::new(4));
+        let event =
+            unwrap!(mgr.with_connected_handle(ConnHandle::new(4), |storage| Ok(storage.events.try_receive().ok())));
+        assert!(matches!(event, Some(ConnectionEvent::LongTermKeyMissing)));
+        // Nothing more, and nothing for a link that is not there.
+        let event =
+            unwrap!(mgr.with_connected_handle(ConnHandle::new(4), |storage| Ok(storage.events.try_receive().ok())));
+        assert!(event.is_none());
+        mgr.report_missing_ltk(ConnHandle::new(5));
     }
 
     #[test]

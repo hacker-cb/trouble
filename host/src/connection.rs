@@ -316,6 +316,11 @@ pub enum ConnectionEvent {
     /// The peer has lost its bond (received pairing request for a bonded peer).
     BondLost,
     #[cfg(feature = "security")]
+    /// The peer asked to encrypt the link with a long term key the host does not hold, and the
+    /// host refused: a peer that bonded with this device and is not recognised now — its bond
+    /// is gone here, or its private address no longer resolves to it.
+    LongTermKeyMissing,
+    #[cfg(feature = "security")]
     /// The link is now encrypted. Fires once per encryption-enable transition,
     /// for both fresh pairings and resumed bonded sessions. For pairings, this
     /// fires alongside `PairingComplete`.
