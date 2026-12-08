@@ -273,6 +273,11 @@ impl Inner {
             peer_identity,
         } = *cmd;
         if command == Command::PairingRequest && !storage.pairable {
+            // Refused before any pairing starts, so no pairing state machine reports it: tell the
+            // application, which may want to say why the peer could not pair.
+            let _ = storage.events.try_send(ConnectionEvent::PairingFailed(Error::Security(
+                Reason::PairingNotSupported,
+            )));
             return Err(Error::Security(Reason::PairingNotSupported));
         }
         if self.is_idle() && command == Command::PairingRequest {
@@ -1721,5 +1726,43 @@ mod tests {
             pairing_request_result_for(&LEGACY_PAIRING_REQUEST, ConnHandle::new(8), peer, Some(false));
         assert_eq!(result, Err(Error::Security(Reason::PairingNotSupported)));
         assert!(!started);
+    }
+
+    /// A pairing request a non-pairable connection refuses reaches the link's events as a failed
+    /// pairing; a pairable one's does not.
+    #[test]
+    fn a_refused_pairing_request_is_reported_to_the_link() {
+        for (pairable, n) in [(false, 0x19), (true, 0x1a)] {
+            let mgr = setup_manager();
+            let handle = ConnHandle::new(u16::from(n));
+            let peer = Identity::from(Address::random([n, 2, 3, 4, 5, 6]));
+            unwrap!(mgr.connect(handle, peer.addr, LeConnRole::Peripheral, ConnParams::new()));
+            unwrap!(mgr.with_connected_handle(handle, |storage| {
+                storage.pairable = pairable;
+                Ok(())
+            }));
+            let mut inner = test_inner(peer.addr);
+            inner.pairing_sm = None;
+            let mut bonds: heapless::Vec<BondInformation, 4> = heapless::Vec::new();
+            let events = Channel::<NoopRawMutex, SecurityEventData, 3>::new();
+            let cmd = SmpCommand {
+                command: Command::PairingRequest,
+                payload: &PAIRING_REQUEST,
+                handle,
+                peer_identity: peer,
+            };
+            let reported = unwrap!(mgr.with_connected_handle(handle, |storage| {
+                let _ = inner.handle_peripheral(&mut bonds, &events, &cmd, mgr, storage);
+                let mut reported = false;
+                while let Ok(event) = storage.events.try_receive() {
+                    reported |= matches!(
+                        event,
+                        ConnectionEvent::PairingFailed(Error::Security(Reason::PairingNotSupported))
+                    );
+                }
+                Ok(reported)
+            }));
+            assert_eq!(reported, !pairable);
+        }
     }
 }
